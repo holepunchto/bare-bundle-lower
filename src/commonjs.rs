@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use swc_core::common::{DUMMY_SP, Mark, Span, SyntaxContext};
 use swc_core::ecma::ast::*;
 use swc_core::ecma::transforms::base::enable_helper;
+use swc_core::ecma::transforms::base::helpers::generated::helper_name;
+use swc_core::ecma::transforms::base::helpers::{HELPERS, Helpers};
 use swc_core::ecma::utils::{ExprFactory, private_ident, quote_ident};
 use swc_core::ecma::visit::{Visit, VisitMut, VisitMutWith, VisitWith, noop_visit_type};
 
@@ -325,6 +327,169 @@ impl VisitMut for RestoreImportAttributes<'_> {
             };
 
             n.args.push(options.as_arg());
+        }
+    }
+}
+
+// Bare takes the default export of a CommonJS module from `exports.default` if
+// it has one and from `exports` otherwise, without regard for `__esModule`, so
+// pass the imports converted to `require()` through a helper that does the
+// same in place of the interop helpers of SWC.
+pub fn rewrite_import_interop(program: &mut Program) {
+    let mut visitor = ImportInterop {
+        helpers: SyntaxContext::empty().apply_mark(HELPERS.with(|helpers| helpers.mark())),
+        helper: private_ident!("_interop_require_bare"),
+        used: false,
+    };
+
+    program.visit_mut_with(&mut visitor);
+
+    if !visitor.used {
+        return;
+    }
+
+    let helper = visitor.declare_helper();
+
+    match program {
+        Program::Module(module) => {
+            let at = module
+                .body
+                .iter()
+                .take_while(|item| item.as_stmt().is_some_and(Stmt::can_precede_directive))
+                .count();
+
+            module.body.insert(at, helper.into());
+        }
+        Program::Script(script) => {
+            let at = script
+                .body
+                .iter()
+                .take_while(|stmt| stmt.can_precede_directive())
+                .count();
+
+            script.body.insert(at, helper);
+        }
+    }
+}
+
+struct ImportInterop {
+    helpers: SyntaxContext,
+    helper: Ident,
+    used: bool,
+}
+
+impl ImportInterop {
+    // function _interop_require_bare(obj) {
+    //   return obj && typeof obj === "object" && "default" in obj
+    //     ? obj
+    //     : _interop_require_wildcard(obj, true);
+    // }
+    fn declare_helper(&self) -> Stmt {
+        let obj = private_ident!("obj");
+
+        let is_object = BinExpr {
+            span: DUMMY_SP,
+            op: op!("==="),
+            left: UnaryExpr {
+                span: DUMMY_SP,
+                op: op!("typeof"),
+                arg: obj.clone().into(),
+            }
+            .into(),
+            right: "object".into(),
+        };
+
+        let has_default = BinExpr {
+            span: DUMMY_SP,
+            op: op!("in"),
+            left: "default".into(),
+            right: obj.clone().into(),
+        };
+
+        let test = BinExpr {
+            span: DUMMY_SP,
+            op: op!("&&"),
+            left: BinExpr {
+                span: DUMMY_SP,
+                op: op!("&&"),
+                left: obj.clone().into(),
+                right: is_object.into(),
+            }
+            .into(),
+            right: has_default.into(),
+        };
+
+        let wildcard = SyntaxContext::empty().apply_mark(enable_helper!(interop_require_wildcard));
+
+        let body = CondExpr {
+            span: DUMMY_SP,
+            test: test.into(),
+            cons: obj.clone().into(),
+            alt: quote_ident!(wildcard, "_interop_require_wildcard")
+                .as_call(DUMMY_SP, vec![obj.clone().as_arg(), true.as_arg()])
+                .into(),
+        };
+
+        FnDecl {
+            ident: self.helper.clone(),
+            declare: false,
+            function: Function {
+                params: vec![obj.into()],
+                body: Some(FunctionBody {
+                    span: DUMMY_SP,
+                    stmts: vec![
+                        ReturnStmt {
+                            span: DUMMY_SP,
+                            arg: Some(body.into()),
+                        }
+                        .into(),
+                    ],
+                }),
+                ..Default::default()
+            }
+            .into(),
+        }
+        .into()
+    }
+}
+
+impl VisitMut for ImportInterop {
+    fn visit_mut_callee(&mut self, n: &mut Callee) {
+        n.visit_mut_children_with(self);
+
+        if let Callee::Expr(callee) = n
+            && let Expr::Ident(Ident { sym, ctxt, .. }) = &**callee
+            && *ctxt == self.helpers
+            && matches!(
+                &**sym,
+                "_interop_require_default" | "_interop_require_wildcard"
+            )
+        {
+            *callee = self.helper.clone().into();
+            self.used = true;
+        }
+    }
+}
+
+// Enable the helpers that `program` refers to in `helpers`, as passes such as
+// the rewriting of interop can leave helpers enabled that are no longer used.
+pub fn enable_referenced_helpers(program: &Program, helpers: &Helpers) {
+    let ctxt = SyntaxContext::empty().apply_mark(helpers.mark());
+
+    program.visit_with(&mut ReferencedHelpers { ctxt, helpers });
+}
+
+struct ReferencedHelpers<'a> {
+    ctxt: SyntaxContext,
+    helpers: &'a Helpers,
+}
+
+impl Visit for ReferencedHelpers<'_> {
+    fn visit_ident(&mut self, n: &Ident) {
+        if n.ctxt == self.ctxt
+            && let Some(name) = n.sym.strip_prefix('_').and_then(helper_name)
+        {
+            self.helpers.enable(name);
         }
     }
 }
