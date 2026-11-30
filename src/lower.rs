@@ -256,10 +256,13 @@ fn lower_module(source: &str, kind: Kind, options: &Options) -> Result<Lowered, 
     let convert = program.is_module() && format == Format::Cjs;
 
     let dynamic_imports = GLOBALS.set(&Globals::new(), || {
-        HELPERS.set(&Helpers::new(false), || {
-            let unresolved_mark = Mark::new();
-            let top_level_mark = Mark::new();
+        let unresolved_mark = Mark::new();
+        let top_level_mark = Mark::new();
 
+        let helpers = Helpers::new(false);
+        let unused = helpers.data();
+
+        let dynamic_imports = HELPERS.set(&helpers, || {
             program.mutate(resolver(unresolved_mark, top_level_mark, false));
 
             let mut attributes = commonjs::ImportAttributes::new();
@@ -306,12 +309,25 @@ fn lower_module(source: &str, kind: Kind, options: &Options) -> Result<Lowered, 
                 commonjs::restore_import_attributes(&mut program, &attributes, unresolved_mark);
             }
 
-            program.mutate(inject_helpers(unresolved_mark));
-            program.mutate(hygiene());
-            program.mutate(fixer(Some(&comments)));
+            if format == Format::Cjs {
+                commonjs::rewrite_import_interop(&mut program);
+            }
 
             Ok(dynamic_imports)
-        })
+        })?;
+
+        let helpers = Helpers::from_data(unused);
+
+        commonjs::enable_referenced_helpers(&program, &helpers);
+
+        HELPERS.set(&helpers, || {
+            program.mutate(inject_helpers(unresolved_mark));
+        });
+
+        program.mutate(hygiene());
+        program.mutate(fixer(Some(&comments)));
+
+        Ok::<_, Errors>(dynamic_imports)
     })?;
 
     let mut code = Vec::new();

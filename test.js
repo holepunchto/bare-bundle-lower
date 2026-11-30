@@ -120,6 +120,44 @@ test('import() is converted to require() in every module with the cjs format', a
   t.is((await module.value()).default, 1)
 })
 
+test('converted imports of CommonJS modules get the same default export as in Bare', async (t) => {
+  const bundle = new Bundle()
+    .write(
+      '/main.mjs',
+      `
+      import compiled, { named } from './compiled.cjs'
+      import * as namespace from './compiled.cjs'
+      import inner from './default.cjs'
+      export default {
+        compiled,
+        named,
+        namespace: namespace.default,
+        inner,
+        imported: import('./compiled.cjs').then((module) => module.default)
+      }
+      `,
+      {
+        main: true,
+        imports: { './compiled.cjs': '/compiled.cjs', './default.cjs': '/default.cjs' }
+      }
+    )
+    .write(
+      '/compiled.cjs',
+      'Object.defineProperty(exports, "__esModule", { value: true }); exports.named = 1'
+    )
+    .write('/default.cjs', "module.exports = { default: 'inner' }")
+
+  const { exports } = eval(compile(lower(bundle)))
+
+  const compiled = { named: 1 }
+
+  t.alike(exports.default.compiled, compiled)
+  t.is(exports.default.named, 1)
+  t.alike(exports.default.namespace, compiled)
+  t.is(exports.default.inner, 'inner')
+  t.alike(await exports.default.imported, compiled)
+})
+
 test('import attributes are passed on to require() when converting to CommonJS', (t) => {
   const bundle = new Bundle().write(
     '/main.mjs',
