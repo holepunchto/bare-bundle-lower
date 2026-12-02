@@ -1,7 +1,10 @@
 use swc_core::common::comments::SingleThreadedComments;
 use swc_core::common::sync::Lrc;
 use swc_core::common::{FileName, GLOBALS, Globals, Mark, SourceMap, Span, Spanned};
-use swc_core::ecma::ast::{EsVersion, Program};
+use swc_core::ecma::ast::{
+    CallExpr, Callee, EsVersion, ExportAll, Expr, ImportDecl, JSXElement, JSXFragment, Lit,
+    NamedExport, Program,
+};
 use swc_core::ecma::codegen::{Config, Emitter, text_writer::JsWriter};
 use swc_core::ecma::parser::{EsSyntax, Parser, StringInput, Syntax};
 use swc_core::ecma::preset_env::transform_from_es_version;
@@ -12,6 +15,8 @@ use swc_core::ecma::transforms::base::{
 use swc_core::ecma::transforms::module::common_js::{self, FeatureFlag};
 use swc_core::ecma::transforms::module::path::Resolver;
 use swc_core::ecma::transforms::module::util::ImportInterop;
+use swc_core::ecma::transforms::react::{self, Runtime};
+use swc_core::ecma::visit::{Visit, VisitWith};
 
 use crate::bundle::{Bundle, Data};
 use crate::commonjs;
@@ -19,6 +24,7 @@ use crate::commonjs;
 pub struct Options {
     pub target: EsVersion,
     pub format: Format,
+    pub jsx_import_source: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -77,6 +83,7 @@ pub fn lower(input: &[u8], options: &Options) -> Result<Vec<u8>, Vec<Diagnostic>
     let assets: Vec<String> = bundle.assets().map(String::from).collect();
 
     let mut requires = Vec::new();
+    let mut jsx_imports = Vec::new();
     let mut diagnostics = Vec::new();
 
     for file in &mut bundle.files {
@@ -101,6 +108,10 @@ pub fn lower(input: &[u8], options: &Options) -> Result<Vec<u8>, Vec<Diagnostic>
                     file.kind = Some("script".into());
                 }
 
+                if !lowered.jsx_imports.is_empty() {
+                    jsx_imports.push((file.url.clone(), lowered.jsx_imports));
+                }
+
                 if lowered.converted {
                     requires.push((file.url.clone(), None));
                 } else if !lowered.dynamic_imports.is_empty() {
@@ -116,6 +127,21 @@ pub fn lower(input: &[u8], options: &Options) -> Result<Vec<u8>, Vec<Diagnostic>
                     end,
                     message,
                 }))
+            }
+        }
+    }
+
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+
+    // The JSX runtime is imported only once JSX is lowered, so the bundle
+    // has no resolution for it from the module yet. Use the one the rest of
+    // the bundle agrees on.
+    for (url, specifiers) in &jsx_imports {
+        for specifier in specifiers {
+            if let Err(message) = bundle.resolve_like_others(url, specifier) {
+                diagnostics.push(Diagnostic::new(url, message));
             }
         }
     }
@@ -175,14 +201,14 @@ fn kind(kind: Option<&str>, url: &str) -> Option<Kind> {
     }
 }
 
-// Without a recorded type, a '.js' file may be either CommonJS or an ES module,
+// Without a recorded type, a '.js' or '.jsx' file may be either CommonJS or an ES module,
 // so let the parser decide from the presence of module syntax.
 fn kind_for_extension(url: &str) -> Option<Kind> {
     if url.ends_with(".cjs") {
         Some(Kind::Script)
     } else if url.ends_with(".mjs") {
         Some(Kind::Module)
-    } else if url.ends_with(".js") {
+    } else if url.ends_with(".js") || url.ends_with(".jsx") {
         Some(Kind::Unambiguous)
     } else {
         None
@@ -192,13 +218,18 @@ fn kind_for_extension(url: &str) -> Option<Kind> {
 struct Lowered {
     code: String,
     converted: bool,
+    jsx_imports: Vec<String>,
     dynamic_imports: Vec<(String, u32, u32)>,
 }
 
 type Errors = Vec<(u32, u32, String)>;
 
 fn lower_module(source: &str, kind: Kind, options: &Options) -> Result<Lowered, Errors> {
-    let Options { target, format } = *options;
+    let Options {
+        target,
+        format,
+        ref jsx_import_source,
+    } = *options;
 
     let cm: Lrc<SourceMap> = Default::default();
     let file = cm.new_source_file(FileName::Anon.into(), source.to_owned());
@@ -222,6 +253,7 @@ fn lower_module(source: &str, kind: Kind, options: &Options) -> Result<Lowered, 
     };
 
     let syntax = Syntax::Es(EsSyntax {
+        jsx: true,
         import_attributes: true,
         explicit_resource_management: true,
         // Bare evaluates every module that is not an ES module inside a
@@ -253,17 +285,52 @@ fn lower_module(source: &str, kind: Kind, options: &Options) -> Result<Lowered, 
         }
     };
 
+    let jsx = contains_jsx(&program);
+
+    // Nothing to lower, so keep the module as it was written.
+    if target == EsVersion::EsNext && format == Format::Esm && !jsx {
+        return Ok(Lowered {
+            code: source.to_owned(),
+            converted: false,
+            jsx_imports: Vec::new(),
+            dynamic_imports: Vec::new(),
+        });
+    }
+
     let convert = program.is_module() && format == Format::Cjs;
 
-    let dynamic_imports = GLOBALS.set(&Globals::new(), || {
+    let (dynamic_imports, jsx_imports) = GLOBALS.set(&Globals::new(), || {
         let unresolved_mark = Mark::new();
         let top_level_mark = Mark::new();
 
         let helpers = Helpers::new(false);
         let unused = helpers.data();
 
-        let dynamic_imports = HELPERS.set(&helpers, || {
+        let (dynamic_imports, jsx_imports) = HELPERS.set(&helpers, || {
             program.mutate(resolver(unresolved_mark, top_level_mark, false));
+
+            let mut jsx_imports = Vec::new();
+
+            if jsx {
+                let before = imports(&program);
+
+                program.mutate(react::jsx(
+                    cm.clone(),
+                    Some(&comments),
+                    react::Options {
+                        runtime: Some(Runtime::Automatic),
+                        import_source: Some(jsx_import_source.as_str().into()),
+                        ..Default::default()
+                    },
+                    top_level_mark,
+                    unresolved_mark,
+                ));
+
+                jsx_imports = imports(&program)
+                    .into_iter()
+                    .filter(|specifier| !before.contains(specifier))
+                    .collect();
+            }
 
             let mut attributes = commonjs::ImportAttributes::new();
             let mut dynamic_imports = Vec::new();
@@ -313,7 +380,7 @@ fn lower_module(source: &str, kind: Kind, options: &Options) -> Result<Lowered, 
                 commonjs::rewrite_import_interop(&mut program);
             }
 
-            Ok(dynamic_imports)
+            Ok((dynamic_imports, jsx_imports))
         })?;
 
         let helpers = Helpers::from_data(unused);
@@ -327,7 +394,7 @@ fn lower_module(source: &str, kind: Kind, options: &Options) -> Result<Lowered, 
         program.mutate(hygiene());
         program.mutate(fixer(Some(&comments)));
 
-        Ok::<_, Errors>(dynamic_imports)
+        Ok::<_, Errors>((dynamic_imports, jsx_imports))
     })?;
 
     let mut code = Vec::new();
@@ -346,6 +413,7 @@ fn lower_module(source: &str, kind: Kind, options: &Options) -> Result<Lowered, 
     Ok(Lowered {
         code: String::from_utf8(code).expect("Codegen produced invalid UTF-8"),
         converted: convert,
+        jsx_imports,
         dynamic_imports: dynamic_imports
             .into_iter()
             .map(|(specifier, span)| {
@@ -354,4 +422,79 @@ fn lower_module(source: &str, kind: Kind, options: &Options) -> Result<Lowered, 
             })
             .collect(),
     })
+}
+
+fn contains_jsx(program: &Program) -> bool {
+    struct Finder(bool);
+
+    impl Visit for Finder {
+        fn visit_jsx_element(&mut self, _: &JSXElement) {
+            self.0 = true;
+        }
+
+        fn visit_jsx_fragment(&mut self, _: &JSXFragment) {
+            self.0 = true;
+        }
+    }
+
+    let mut finder = Finder(false);
+    program.visit_with(&mut finder);
+    finder.0
+}
+
+// The specifiers of the static imports, exports from, and `require()` calls
+// of a module.
+fn imports(program: &Program) -> Vec<String> {
+    #[derive(Default)]
+    struct Collector(Vec<String>);
+
+    impl Collector {
+        fn add(&mut self, specifier: String) {
+            if !self.0.contains(&specifier) {
+                self.0.push(specifier);
+            }
+        }
+    }
+
+    impl Visit for Collector {
+        fn visit_import_decl(&mut self, decl: &ImportDecl) {
+            self.add(decl.src.value.to_atom_lossy().to_string());
+        }
+
+        fn visit_export_all(&mut self, export: &ExportAll) {
+            self.add(export.src.value.to_atom_lossy().to_string());
+        }
+
+        fn visit_named_export(&mut self, export: &NamedExport) {
+            if let Some(src) = &export.src {
+                self.add(src.value.to_atom_lossy().to_string());
+            }
+        }
+
+        fn visit_call_expr(&mut self, call: &CallExpr) {
+            call.visit_children_with(self);
+
+            let Callee::Expr(callee) = &call.callee else {
+                return;
+            };
+
+            let Expr::Ident(ident) = &**callee else {
+                return;
+            };
+
+            if ident.sym != "require" {
+                return;
+            }
+
+            if let Some(arg) = call.args.first()
+                && let Expr::Lit(Lit::Str(specifier)) = &*arg.expr
+            {
+                self.add(specifier.value.to_atom_lossy().to_string());
+            }
+        }
+    }
+
+    let mut collector = Collector::default();
+    program.visit_with(&mut collector);
+    collector.0
 }

@@ -16,6 +16,7 @@ typedef struct {
 typedef struct {
   bare_bundle_lower_string_t target;
   bare_bundle_lower_string_t format;
+  bare_bundle_lower_string_t jsx_import_source;
 } bare_bundle_lower_options_t;
 
 typedef struct {
@@ -143,8 +144,8 @@ static js_value_t *
 bare_bundle_lower_lower(js_env_t *env, js_callback_info_t *info) {
   int err;
 
-  size_t argc = 5;
-  js_value_t *argv[5];
+  size_t argc = 6;
+  js_value_t *argv[6];
 
   err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
   assert(err == 0);
@@ -216,6 +217,17 @@ bare_bundle_lower_lower(js_env_t *env, js_callback_info_t *info) {
     return NULL;
   }
 
+  bare_bundle_lower_string_t jsx_import_source;
+  if (bare_bundle_lower__get_string(env, argv[5], &jsx_import_source) < 0) {
+    free((void *) target.data);
+    free((void *) format.data);
+
+    err = js_throw_type_error(env, NULL, "JSX import source must be a string");
+    assert(err == 0);
+
+    return NULL;
+  }
+
   const uint8_t *input = (const uint8_t *) data + offset;
 
   // The lowering reads the input as UTF-8 text and must not see it change
@@ -228,6 +240,7 @@ bare_bundle_lower_lower(js_env_t *env, js_callback_info_t *info) {
     if (copy == NULL) {
       free((void *) target.data);
       free((void *) format.data);
+      free((void *) jsx_import_source.data);
 
       err = js_throw_error(env, NULL, "Out of memory");
       assert(err == 0);
@@ -243,6 +256,7 @@ bare_bundle_lower_lower(js_env_t *env, js_callback_info_t *info) {
   bare_bundle_lower_options_t options = {
     .target = target,
     .format = format,
+    .jsx_import_source = jsx_import_source,
   };
 
   bare_bundle_lower_result_t result;
@@ -252,6 +266,7 @@ bare_bundle_lower_lower(js_env_t *env, js_callback_info_t *info) {
 
   free((void *) target.data);
   free((void *) format.data);
+  free((void *) jsx_import_source.data);
 
   js_value_t *output;
   err = js_create_object(env, &output);

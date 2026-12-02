@@ -28,6 +28,16 @@ interface LowerOptions {
    * module, for engines that support neither. `es5` only supports `'cjs'`.
    */
   format?: LowerFormat
+  /** How to lower JSX. */
+  jsx?: LowerJSXOptions
+}
+
+interface LowerJSXOptions {
+  /**
+   * The module to import the JSX runtime from, as `${importSource}/jsx-runtime` (default `'react'`).
+   * A module can name another with a `@jsxImportSource` comment.
+   */
+  importSource?: string
 }
 
 interface LowerDiagnostic {
@@ -49,7 +59,13 @@ interface LowerDiagnostic {
 declare function lower(bundle: Bundle | Buffer, opts?: LowerOptions): Bundle
 
 declare namespace lower {
-  export { type LowerTarget, type LowerFormat, type LowerOptions, type LowerDiagnostic }
+  export {
+    type LowerTarget,
+    type LowerFormat,
+    type LowerOptions,
+    type LowerJSXOptions,
+    type LowerDiagnostic
+  }
 }
 
 export = lower

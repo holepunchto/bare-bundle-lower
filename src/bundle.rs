@@ -119,6 +119,72 @@ impl<'a> Bundle<'a> {
         }
     }
 
+    // Resolve `specifier` from the module at `url` as the other modules of
+    // the bundle do, unless the module or the bundle import map already
+    // resolves it.
+    pub fn resolve_like_others(&mut self, url: &str, specifier: &str) -> Result<(), String> {
+        if self
+            .header
+            .get("imports")
+            .and_then(|imports| imports.get(specifier))
+            .is_some()
+        {
+            return Ok(());
+        }
+
+        let resolutions = self
+            .header
+            .entry("resolutions")
+            .or_insert_with(|| Value::Object(Map::new()));
+
+        let Value::Object(resolutions) = resolutions else {
+            return Err("Invalid bundle resolutions".into());
+        };
+
+        if resolutions
+            .get(url)
+            .and_then(|imports| imports.get(specifier))
+            .is_some()
+        {
+            return Ok(());
+        }
+
+        let mut found: Option<&Value> = None;
+
+        for imports in resolutions.values() {
+            let Some(entry) = imports.get(specifier) else {
+                continue;
+            };
+
+            match found {
+                Some(other) if other != entry => {
+                    return Err(format!(
+                        "Cannot resolve '{specifier}' as the bundle resolves it to different modules"
+                    ));
+                }
+                _ => found = Some(entry),
+            }
+        }
+
+        let Some(entry) = found.cloned() else {
+            return Err(format!(
+                "Cannot resolve '{specifier}' as no other module of the bundle imports it"
+            ));
+        };
+
+        let imports = resolutions
+            .entry(url)
+            .or_insert_with(|| Value::Object(Map::new()));
+
+        let Value::Object(imports) = imports else {
+            return Err(format!("Invalid resolutions for '{url}'"));
+        };
+
+        imports.insert(specifier.into(), entry);
+
+        Ok(())
+    }
+
     pub fn resolves_differently_as_require(&self, url: &str, specifier: &str) -> bool {
         let Some(entry) = self
             .header

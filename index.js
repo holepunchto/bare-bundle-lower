@@ -19,11 +19,17 @@ const targets = new Set([
 const formats = new Set(['esm', 'cjs'])
 
 module.exports = function lower(bundle, opts = {}) {
-  const { target = 'es5', format = target === 'es5' ? 'cjs' : 'esm' } = opts
+  const { target = 'es5', format = target === 'es5' ? 'cjs' : 'esm', jsx } = opts
+
+  const { importSource = 'react' } = jsx || {}
 
   if (!targets.has(target)) throw new TypeError(`Unknown target '${target}'`)
 
   if (!formats.has(format)) throw new TypeError(`Unknown format '${format}'`)
+
+  if (typeof importSource !== 'string' || importSource === '') {
+    throw new TypeError('JSX import source must be a non-empty string')
+  }
 
   if (target === 'es5' && format === 'esm') {
     throw new TypeError(`Target '${target}' does not support ES modules`)
@@ -33,7 +39,14 @@ module.exports = function lower(bundle, opts = {}) {
 
   const input = bundle.toBuffer()
 
-  const result = binding.lower(input.buffer, input.byteOffset, input.byteLength, target, format)
+  const result = binding.lower(
+    input.buffer,
+    input.byteOffset,
+    input.byteLength,
+    target,
+    format,
+    importSource
+  )
 
   if (result.diagnostics) throw createError(bundle, result.diagnostics)
 

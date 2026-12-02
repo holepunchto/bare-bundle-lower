@@ -18,6 +18,7 @@ pub struct bare_bundle_lower_string_t {
 pub struct bare_bundle_lower_options_t {
     target: bare_bundle_lower_string_t,
     format: bare_bundle_lower_string_t,
+    jsx_import_source: bare_bundle_lower_string_t,
 }
 
 #[repr(C)]
@@ -75,7 +76,16 @@ pub unsafe extern "C" fn bare_bundle_lower(
             )]);
         };
 
-        lower::lower(slice_or_empty(input, len), &Options { target, format })
+        let jsx_import_source = to_string(&options.jsx_import_source);
+
+        lower::lower(
+            slice_or_empty(input, len),
+            &Options {
+                target,
+                format,
+                jsx_import_source,
+            },
+        )
     }));
 
     let (data, diagnostics) = match outcome {
