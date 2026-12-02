@@ -307,12 +307,93 @@ test('assets and files that are not modules are untouched', (t) => {
   t.is(lowered.type('/template.js'), 'text')
 })
 
+test('JSX is lowered to calls to the runtime that the bundle resolves', (t) => {
+  const runtime = `
+    const element = (type, props) => ({ type, props })
+    exports.jsx = exports.jsxs = element
+    exports.Fragment = 'Fragment'
+  `
+
+  const bundle = new Bundle()
+    .write('/index.js', "require('react/jsx-runtime')\nmodule.exports = require('./app.js')", {
+      main: true,
+      imports: { 'react/jsx-runtime': '/jsx-runtime.js', './app.js': '/app.js' }
+    })
+    .write(
+      '/app.js',
+      'const name = \'Bare\'\nmodule.exports = <view id="a"><>Hello {name}</></view>\n'
+    )
+    .write('/jsx-runtime.js', runtime)
+
+  const lowered = lower(bundle)
+
+  t.alike(lowered.resolutions['/app.js'], { 'react/jsx-runtime': '/jsx-runtime.js' })
+
+  const { exports } = eval(compile(lowered))
+
+  t.alike(exports, {
+    type: 'view',
+    props: {
+      id: 'a',
+      children: { type: 'Fragment', props: { children: ['Hello ', 'Bare'] } }
+    }
+  })
+})
+
+test('JSX in an ES module imports the runtime', (t) => {
+  const bundle = new Bundle()
+    .write('/index.mjs', "import 'preact/jsx-runtime'\nexport { default } from './app.mjs'", {
+      main: true,
+      imports: { 'preact/jsx-runtime': '/jsx-runtime.mjs', './app.mjs': '/app.mjs' }
+    })
+    .write('/app.mjs', 'export default <View />')
+    .write('/jsx-runtime.mjs', 'export const jsx = (type) => type')
+
+  const lowered = lower(bundle, { target: 'esnext', jsx: { importSource: 'preact' } })
+
+  t.ok(lowered.read('/app.mjs').toString().includes('from "preact/jsx-runtime"'))
+  t.alike(lowered.resolutions['/app.mjs'], { 'preact/jsx-runtime': '/jsx-runtime.mjs' })
+})
+
+test('JSX in a .jsx file without a recorded type is lowered', (t) => {
+  const bundle = new Bundle()
+    .write('/main.js', "require('react/jsx-runtime')", {
+      main: true,
+      imports: { 'react/jsx-runtime': '/jsx-runtime.js' }
+    })
+    .write('/app.jsx', 'module.exports = <view />')
+
+  t.ok(lower(bundle).read('/app.jsx').toString().includes('jsx-runtime'))
+})
+
+test('JSX cannot be lowered unless the bundle resolves its runtime one way', (t) => {
+  const lowerWith = (...resolved) => {
+    const bundle = new Bundle().write('/app.js', 'module.exports = <View />', { main: true })
+
+    resolved.forEach((target, i) =>
+      bundle.write(`/${i}.js`, "require('react/jsx-runtime')", {
+        imports: { 'react/jsx-runtime': target }
+      })
+    )
+
+    return lower(bundle)
+  }
+
+  t.exception.all(() => lowerWith(), /Cannot resolve 'react\/jsx-runtime' as no other module/)
+  t.exception.all(
+    () => lowerWith('/a.js', '/b.js'),
+    /Cannot resolve 'react\/jsx-runtime' as the bundle resolves it to different modules/
+  )
+  t.execution(() => lowerWith('/a.js', '/a.js'))
+})
+
 test('unknown targets and formats are rejected', (t) => {
   const bundle = new Bundle().write('/main.js', 'module.exports = 1', { main: true })
 
   t.exception.all(() => lower(bundle, { target: 'es4' }), TypeError)
   t.exception.all(() => lower(bundle, { format: 'amd' }), TypeError)
   t.exception.all(() => lower(bundle, { target: 'es5', format: 'esm' }), TypeError)
+  t.exception.all(() => lower(bundle, { jsx: { importSource: '' } }), TypeError)
 })
 
 function sources(bundle) {

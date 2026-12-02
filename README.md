@@ -25,6 +25,19 @@ Modules are produced in one of two formats, set with `format`. With `esm`, the d
 
 With `cjs`, ES modules are converted to CommonJS and `import()` is converted to `require()` in every module, including CommonJS modules. Lowered modules are recorded with type `script`, and the imports converted to `require()` resolve with the `require` condition in place of the `import` condition. Import attributes are passed on to `require()`. As in Bare, the default export of a CommonJS module is its `exports.default` if it has one and its whole `exports` otherwise, regardless of `__esModule`. The `import.meta` properties of converted modules are rewritten to their CommonJS equivalents: `url` to `module.url.href`, `main` to `require.main === module`, `cache` to `require.cache`, `dirname` to `__dirname`, `filename` to `__filename`, `resolve()` to `require.resolve()`, `addon()` to `require.addon()`, and `asset()` to `require.asset()`. Top-level `await` cannot be converted and is reported as an error. A CommonJS module shares the resolutions of its own `require()` calls with its converted `import()` calls, so an `import()` of a specifier that the module resolves to a different module for `require()` cannot be converted either and is reported as an error.
 
+JSX is lowered too, with the automatic runtime of React. A module that uses JSX imports `jsx()`, `jsxs()` and `Fragment` from `react/jsx-runtime`, or from `${importSource}/jsx-runtime` with `{ jsx: { importSource } }`. A module can also name its own import source with a `@jsxImportSource` comment. The import is added after bundling, so the bundle has no resolution for it from that module. The module resolves it as the other modules of the bundle do, so another module must import the runtime, such as the entry point of the application. A bundle that resolves it to different modules, or not at all, is reported as an error.
+
+```js
+const bundle = new Bundle()
+  .write('/main.js', "require('react/jsx-runtime')\nrequire('./app.js')", {
+    main: true,
+    imports: { 'react/jsx-runtime': '/node_modules/react/jsx-runtime.js', './app.js': '/app.js' }
+  })
+  .write('/app.js', 'module.exports = <Text>Hello</Text>')
+
+lower(bundle, { target: 'esnext', format: 'cjs' })
+```
+
 ## License
 
 Apache-2.0
