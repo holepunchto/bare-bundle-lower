@@ -185,6 +185,88 @@ pub fn lower(input: &[u8], options: &Options) -> Result<Vec<u8>, Vec<Diagnostic>
     Ok(bundle.serialize())
 }
 
+pub struct LoweredModule {
+    pub code: Vec<u8>,
+    // What the module became, as JSON for the binding to pass on: its
+    // extension, the specifiers that lowering added, and the specifiers that
+    // now resolve as `require()`.
+    pub meta: String,
+}
+
+// The module is handled as it would be in a bundle, so one that a bundle would
+// leave untouched is returned as it is.
+pub fn lower_one(
+    url: &str,
+    kind: Option<&str>,
+    input: &[u8],
+    options: &Options,
+) -> Result<LoweredModule, Vec<Diagnostic>> {
+    let extension = extension_of(url);
+
+    let Some(kind) = self::kind(kind, url) else {
+        return Ok(LoweredModule {
+            code: input.to_vec(),
+            meta: meta(extension, &[], &[]),
+        });
+    };
+
+    let Ok(source) = std::str::from_utf8(input) else {
+        return Err(vec![Diagnostic::new(url, "Module is not valid UTF-8")]);
+    };
+
+    let lowered = lower_module(source, kind, options).map_err(|errors| {
+        errors
+            .into_iter()
+            .map(|(start, end, message)| Diagnostic {
+                url: url.into(),
+                start,
+                end,
+                message,
+            })
+            .collect::<Vec<_>>()
+    })?;
+
+    let extension = if lowered.converted {
+        ".cjs"
+    } else if extension == ".jsx" {
+        ".js"
+    } else {
+        extension
+    };
+
+    let mut required = lowered.converted_imports;
+
+    for (specifier, _, _) in lowered.dynamic_imports {
+        if !required.contains(&specifier) {
+            required.push(specifier);
+        }
+    }
+
+    Ok(LoweredModule {
+        code: lowered.code.into_bytes(),
+        meta: meta(extension, &lowered.jsx_imports, &required),
+    })
+}
+
+fn extension_of(url: &str) -> &str {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let name = &path[path.rfind('/').map_or(0, |i| i + 1)..];
+
+    match name.rfind('.') {
+        Some(i) if i > 0 => &name[i..],
+        _ => "",
+    }
+}
+
+fn meta(extension: &str, added: &[String], required: &[String]) -> String {
+    serde_json::json!({
+        "extension": extension,
+        "added": added,
+        "required": required,
+    })
+    .to_string()
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     Script,
@@ -220,6 +302,9 @@ struct Lowered {
     converted: bool,
     jsx_imports: Vec<String>,
     dynamic_imports: Vec<(String, u32, u32)>,
+    // The static imports, exports from and `require()` calls of a converted
+    // module, which all resolve as `require()` once it is converted.
+    converted_imports: Vec<String>,
 }
 
 type Errors = Vec<(u32, u32, String)>;
@@ -294,19 +379,20 @@ fn lower_module(source: &str, kind: Kind, options: &Options) -> Result<Lowered, 
             converted: false,
             jsx_imports: Vec::new(),
             dynamic_imports: Vec::new(),
+            converted_imports: Vec::new(),
         });
     }
 
     let convert = program.is_module() && format == Format::Cjs;
 
-    let (dynamic_imports, jsx_imports) = GLOBALS.set(&Globals::new(), || {
+    let (dynamic_imports, jsx_imports, converted_imports) = GLOBALS.set(&Globals::new(), || {
         let unresolved_mark = Mark::new();
         let top_level_mark = Mark::new();
 
         let helpers = Helpers::new(false);
         let unused = helpers.data();
 
-        let (dynamic_imports, jsx_imports) = HELPERS.set(&helpers, || {
+        let (dynamic_imports, jsx_imports, converted_imports) = HELPERS.set(&helpers, || {
             program.mutate(resolver(unresolved_mark, top_level_mark, false));
 
             let mut jsx_imports = Vec::new();
@@ -334,6 +420,12 @@ fn lower_module(source: &str, kind: Kind, options: &Options) -> Result<Lowered, 
 
             let mut attributes = commonjs::ImportAttributes::new();
             let mut dynamic_imports = Vec::new();
+
+            let converted_imports = if convert {
+                imports(&program)
+            } else {
+                Vec::new()
+            };
 
             if convert {
                 let top_level_await = commonjs::check_top_level_await(&program);
@@ -380,7 +472,7 @@ fn lower_module(source: &str, kind: Kind, options: &Options) -> Result<Lowered, 
                 commonjs::rewrite_import_interop(&mut program);
             }
 
-            Ok((dynamic_imports, jsx_imports))
+            Ok((dynamic_imports, jsx_imports, converted_imports))
         })?;
 
         let helpers = Helpers::from_data(unused);
@@ -394,7 +486,7 @@ fn lower_module(source: &str, kind: Kind, options: &Options) -> Result<Lowered, 
         program.mutate(hygiene());
         program.mutate(fixer(Some(&comments)));
 
-        Ok::<_, Errors>((dynamic_imports, jsx_imports))
+        Ok::<_, Errors>((dynamic_imports, jsx_imports, converted_imports))
     })?;
 
     let mut code = Vec::new();
@@ -421,6 +513,7 @@ fn lower_module(source: &str, kind: Kind, options: &Options) -> Result<Lowered, 
                 (specifier, start, end)
             })
             .collect(),
+        converted_imports,
     })
 }
 
