@@ -33,6 +33,7 @@ pub struct bare_bundle_lower_diagnostic_t {
 pub struct bare_bundle_lower_result_t {
     data: *const u8,
     len: usize,
+    meta: bare_bundle_lower_string_t,
     diagnostics: *const bare_bundle_lower_diagnostic_t,
     diagnostics_len: usize,
     internal: *mut c_void,
@@ -40,6 +41,7 @@ pub struct bare_bundle_lower_result_t {
 
 struct Owned {
     data: Vec<u8>,
+    meta: String,
     diagnostics: Vec<Diagnostic>,
     views: Vec<bare_bundle_lower_diagnostic_t>,
 }
@@ -56,43 +58,87 @@ pub unsafe extern "C" fn bare_bundle_lower(
     result: *mut bare_bundle_lower_result_t,
 ) -> i32 {
     let outcome = catch_unwind(AssertUnwindSafe(|| unsafe {
-        let options = &*options;
+        let options = parse_options(&*options)?;
 
-        let target = to_string(&options.target);
-
-        let Some(target) = lower::parse_target(&target) else {
-            return Err(vec![Diagnostic::new(
-                "",
-                format!("Unknown target '{target}'"),
-            )]);
-        };
-
-        let format = to_string(&options.format);
-
-        let Some(format) = lower::parse_format(&format) else {
-            return Err(vec![Diagnostic::new(
-                "",
-                format!("Unknown format '{format}'"),
-            )]);
-        };
-
-        let jsx_import_source = to_string(&options.jsx_import_source);
-
-        lower::lower(
-            slice_or_empty(input, len),
-            &Options {
-                target,
-                format,
-                jsx_import_source,
-            },
-        )
+        lower::lower(slice_or_empty(input, len), &options).map(|data| (data, String::new()))
     }));
 
-    let (data, diagnostics) = match outcome {
-        Ok(Ok(data)) => (data, Vec::new()),
-        Ok(Err(diagnostics)) => (Vec::new(), diagnostics),
+    unsafe { finish(outcome, result) }
+}
+
+/// Lower the single module at `url`, of type `kind`, or of the type its
+/// extension implies if `kind` is empty.
+///
+/// # Safety
+///
+/// `options`, `url`, `kind` and `result` must be valid pointers, and `input`
+/// must point to `len` readable bytes that are not modified for the duration
+/// of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bare_bundle_lower_module(
+    options: *const bare_bundle_lower_options_t,
+    url: *const bare_bundle_lower_string_t,
+    kind: *const bare_bundle_lower_string_t,
+    input: *const u8,
+    len: usize,
+    result: *mut bare_bundle_lower_result_t,
+) -> i32 {
+    let outcome = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let options = parse_options(&*options)?;
+
+        let url = to_string(&*url);
+        let kind = to_string(&*kind);
+
+        lower::lower_one(
+            &url,
+            (!kind.is_empty()).then_some(kind.as_str()),
+            slice_or_empty(input, len),
+            &options,
+        )
+        .map(|lowered| (lowered.code, lowered.meta))
+    }));
+
+    unsafe { finish(outcome, result) }
+}
+
+unsafe fn parse_options(options: &bare_bundle_lower_options_t) -> Result<Options, Vec<Diagnostic>> {
+    let target = unsafe { to_string(&options.target) };
+
+    let Some(target) = lower::parse_target(&target) else {
+        return Err(vec![Diagnostic::new(
+            "",
+            format!("Unknown target '{target}'"),
+        )]);
+    };
+
+    let format = unsafe { to_string(&options.format) };
+
+    let Some(format) = lower::parse_format(&format) else {
+        return Err(vec![Diagnostic::new(
+            "",
+            format!("Unknown format '{format}'"),
+        )]);
+    };
+
+    let jsx_import_source = unsafe { to_string(&options.jsx_import_source) };
+
+    Ok(Options {
+        target,
+        format,
+        jsx_import_source,
+    })
+}
+
+unsafe fn finish(
+    outcome: std::thread::Result<Result<(Vec<u8>, String), Vec<Diagnostic>>>,
+    result: *mut bare_bundle_lower_result_t,
+) -> i32 {
+    let (data, meta, diagnostics) = match outcome {
+        Ok(Ok((data, meta))) => (data, meta, Vec::new()),
+        Ok(Err(diagnostics)) => (Vec::new(), String::new(), diagnostics),
         Err(_) => (
             Vec::new(),
+            String::new(),
             vec![Diagnostic::new("", "Internal lowering error")],
         ),
     };
@@ -109,6 +155,7 @@ pub unsafe extern "C" fn bare_bundle_lower(
 
     let owned = Box::new(Owned {
         data,
+        meta,
         diagnostics,
         views,
     });
@@ -119,6 +166,7 @@ pub unsafe extern "C" fn bare_bundle_lower(
         *result = bare_bundle_lower_result_t {
             data: owned.data.as_ptr(),
             len: owned.data.len(),
+            meta: to_view(&owned.meta),
             diagnostics: owned.views.as_ptr(),
             diagnostics_len: owned.views.len(),
             internal: Box::into_raw(owned).cast(),
@@ -143,6 +191,7 @@ pub unsafe extern "C" fn bare_bundle_lower_result_free(result: *mut bare_bundle_
 
         result.data = ptr::null();
         result.len = 0;
+        result.meta = to_view("");
         result.diagnostics = ptr::null();
         result.diagnostics_len = 0;
         result.internal = ptr::null_mut();

@@ -3,6 +3,7 @@ const acorn = require('acorn')
 const Bundle = require('bare-bundle')
 const compile = require('bare-bundle-compile')
 const lower = require('.')
+const lowerModule = require('./module')
 
 test('lowered bundle is ES5 and evaluates to the same exports', async (t) => {
   const bundle = new Bundle()
@@ -399,3 +400,44 @@ test('unknown targets and formats are rejected', (t) => {
 function sources(bundle) {
   return Object.fromEntries([...bundle].map(([key, data]) => [key, data.toString()]))
 }
+
+test('a module with JSX is lowered to JavaScript that imports the runtime', (t) => {
+  const result = lowerModule('file:///app/app.jsx', 'module.exports = <Text>Hello</Text>', {
+    target: 'esnext',
+    format: 'cjs'
+  })
+
+  t.is(result.extension, '.js')
+  t.alike(result.added, ['react/jsx-runtime'])
+  t.alike(result.required, [])
+  t.ok(result.source.toString().includes('require("react/jsx-runtime")'))
+})
+
+test('an ES module converted to CommonJS resolves its imports as require()', (t) => {
+  const result = lowerModule(
+    new URL('file:///app/main.mjs'),
+    "import value from './value.js'\nexport const later = () => import('./later.js')",
+    { target: 'esnext', format: 'cjs' }
+  )
+
+  t.is(result.extension, '.cjs')
+  t.alike(result.required, ['./value.js', './later.js'])
+  t.execution(() => acorn.parse(result.source.toString(), { ecmaVersion: 'latest' }))
+})
+
+test('a module that a bundle would leave untouched is returned as it is', (t) => {
+  const result = lowerModule('file:///app/data.json', '{ "value": 1 }')
+
+  t.is(result.extension, '.json')
+  t.is(result.source.toString(), '{ "value": 1 }')
+})
+
+test('a module that cannot be lowered is reported where the problem is', (t) => {
+  try {
+    lowerModule('file:///app/broken.js', 'const a = 1\nlet = ;')
+    t.fail('should throw')
+  } catch (err) {
+    t.ok(err instanceof SyntaxError)
+    t.is(err.message, 'Expression expected at file:///app/broken.js:2:7')
+  }
+})

@@ -38,6 +38,22 @@ const bundle = new Bundle()
 lower(bundle, { target: 'esnext', format: 'cjs' })
 ```
 
+### Single modules
+
+`bare-bundle-lower/module` lowers one module at a time, before there is a bundle. It takes the URL and source of the module and the same options, and `type` in place of the type a bundle header records:
+
+```js
+const lowerModule = require('bare-bundle-lower/module')
+
+const { source, extension, added, required } = lowerModule(
+  'file:///app/app.jsx',
+  'module.exports = <Text>Hello</Text>',
+  { target: 'esnext', format: 'cjs' }
+)
+```
+
+Nothing is resolved, so the result reports what the caller has to resolve itself. `added` lists the specifiers that lowering added, such as `react/jsx-runtime`. `required` lists the specifiers that now resolve with the `require` condition: every import of an ES module converted to CommonJS, and every converted `import()`. `extension` is the extension to store the module with: `.cjs` for an ES module converted to CommonJS, `.js` for any other `.jsx` module, and the extension of the URL otherwise. A module that a bundle would leave untouched is returned as it is.
+
 ## License
 
 Apache-2.0

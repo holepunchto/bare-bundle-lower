@@ -7,6 +7,10 @@
     ".": {
       "types": "./index.d.ts",
       "default": "./index.js"
+    },
+    "./module": {
+      "types": "./module.d.ts",
+      "default": "./module.js"
     }
   },
   "imports": {
@@ -18,6 +22,8 @@
   "files": [
     "index.js",
     "index.d.ts",
+    "module.js",
+    "module.d.ts",
     "binding.c",
     "src",
     "Cargo.toml",
